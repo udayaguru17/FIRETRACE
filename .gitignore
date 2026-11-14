@@ -1,0 +1,33 @@
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+
+# Node
+node_modules/
+dist/
+coverage/
+
+# Environment secrets
+.env
+.env.*
+!.env.example
+
+# Satellite datasets - never upload raw or processed data
+datasets/raw/
+datasets/processed/
+
+# Keep dataset folders in Git
+!datasets/raw/.gitkeep
+!datasets/processed/.gitkeep
+
+# Operating system
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
