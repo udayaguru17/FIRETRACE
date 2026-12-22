@@ -31,3 +31,13 @@ Thumbs.db
 
 # Logs
 *.log
+
+# Local crash recordings and temporary files
+frontend/.emergent/
+matching_script.txt
+
+# Old frontend backup
+frontend_old_backup/
+
+# Duplicate Cesium assets (use installed npm package)
+frontend/dummy-non-existing-folder/

@@ -1,4 +1,28 @@
-# React + TypeScript + Vite
+# FIRETRACE frontend
+
+## Run locally
+
+Start the FastAPI backend at `http://127.0.0.1:8000`, then run:
+
+```powershell
+cd frontend
+npm install
+npm run dev
+```
+
+Vite serves the frontend on port 3000 and proxies `/api` requests to the backend. The globe uses public NASA GIBS WMTS imagery (Blue Marble Next Generation plus date-selected MODIS Terra corrected true color); no imagery API key is required. Cesium workers and static assets are served from `/cesium/` in development and copied into the production build.
+
+The proxy is the default API connection. To call a backend directly, set `VITE_API_BASE_URL` (for example, `http://127.0.0.1:8000`); the older `VITE_API_URL` name remains supported.
+
+The map uses `/api/observations/spatial-grid` at global scales and the paginated `/api/observations` endpoint when zoomed in. Both requests are date- and viewport-bounded; point responses are limited to 1,000 per request. The selected UTC timestamp drives Cesium's astronomical lighting, while the observation API filters by acquisition date.
+
+Run `npm run typecheck`, `npm run lint`, and `npm run build` from `frontend` to validate the app.
+
+---
+
+The remainder of this file contains the original Vite template notes.
+
+## React + TypeScript + Vite
 
 This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
 

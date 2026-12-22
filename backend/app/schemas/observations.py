@@ -96,7 +96,9 @@ class ObservationPage(BaseModel):
 
     items: list[ObservationRecord]
 
-    total: int = Field(ge=0)
+    # None means an exact count was not calculated.
+    total: int | None = Field(default=None, ge=0)
+
     limit: int = Field(ge=1)
     offset: int = Field(ge=0)
     has_more: bool

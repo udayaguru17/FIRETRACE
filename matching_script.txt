@@ -1,0 +1,659 @@
+﻿
+from __future__ import annotations
+
+import math
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Callable
+
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pyarrow.dataset as ds
+from scipy.spatial import cKDTree
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+INPUT_FILE = (
+    ROOT
+    / "datasets"
+    / "processed"
+    / "fire_observations_historical_2006_2025.parquet"
+)
+
+DEFAULT_OUTPUT_ROOT = (
+    ROOT / "datasets" / "processed" / "diagnostics"
+)
+
+MAX_DISTANCE_KM = 10.0
+MAX_TIME_MINUTES = 360
+
+DISTANCE_THRESHOLDS_KM = [1, 2, 5, 10]
+TIME_THRESHOLDS_MINUTES = [30, 60, 180, 360]
+
+EARTH_RADIUS_KM = 6371.0088
+
+REQUIRED_COLUMNS = [
+    "latitude",
+    "longitude",
+    "acquisition_date",
+    "acquisition_datetime_utc",
+    "platform",
+    "type_original",
+    "confidence_original",
+    "confidence_scale",
+    "frp_original",
+    "frp_valid",
+    "daynight",
+    "scan",
+    "track",
+    "source_file",
+]
+
+
+class JobCancelledError(Exception):
+    """Raised when a worker requests cancellation."""
+
+
+def report_progress(
+    callback: Callable[[int, str], None] | None,
+    progress: int,
+    message: str,
+) -> None:
+    if callback is not None:
+        callback(progress, message)
+
+
+def check_cancelled(
+    cancellation_check: Callable[[], bool] | None,
+) -> None:
+    if cancellation_check is not None and cancellation_check():
+        raise JobCancelledError("Matching job was cancelled.")
+
+
+def build_date_filter(
+    dataset: ds.Dataset,
+    start_date: date,
+    end_exclusive: date,
+):
+    """Build a date filter supporting common Arrow date column types."""
+
+    field_type = dataset.schema.field("acquisition_date").type
+    field = ds.field("acquisition_date")
+
+    if pa.types.is_string(field_type) or pa.types.is_large_string(field_type):
+        start_value = start_date.isoformat()
+        end_value = end_exclusive.isoformat()
+
+    elif pa.types.is_date(field_type):
+        start_value = pa.scalar(start_date, type=field_type)
+        end_value = pa.scalar(end_exclusive, type=field_type)
+
+    elif pa.types.is_timestamp(field_type):
+        start_datetime = datetime.combine(
+            start_date,
+            datetime.min.time(),
+            tzinfo=timezone.utc,
+        )
+        end_datetime = datetime.combine(
+            end_exclusive,
+            datetime.min.time(),
+            tzinfo=timezone.utc,
+        )
+        start_value = pa.scalar(start_datetime, type=field_type)
+        end_value = pa.scalar(end_datetime, type=field_type)
+
+    else:
+        raise ValueError(
+            "Unsupported acquisition_date type: "
+            f"{field_type}. Please inspect the Parquet schema."
+        )
+
+    return (field >= start_value) & (field < end_value)
+
+
+def haversine_km(
+    lat1: np.ndarray,
+    lon1: np.ndarray,
+    lat2: np.ndarray,
+    lon2: np.ndarray,
+) -> np.ndarray:
+    """Calculate great-circle distances between coordinate arrays."""
+
+    lat1_rad = np.radians(lat1)
+    lon1_rad = np.radians(lon1)
+    lat2_rad = np.radians(lat2)
+    lon2_rad = np.radians(lon2)
+
+    delta_lat = lat2_rad - lat1_rad
+    delta_lon = lon2_rad - lon1_rad
+
+    a = (
+        np.sin(delta_lat / 2.0) ** 2
+        + np.cos(lat1_rad)
+        * np.cos(lat2_rad)
+        * np.sin(delta_lon / 2.0) ** 2
+    )
+
+    a = np.clip(a, 0.0, 1.0)
+
+    return (
+        2.0
+        * EARTH_RADIUS_KM
+        * np.arcsin(np.sqrt(a))
+    )
+
+
+def coordinates_to_xyz(
+    latitudes: np.ndarray,
+    longitudes: np.ndarray,
+) -> np.ndarray:
+    """Convert latitude/longitude to 3D unit-sphere coordinates."""
+
+    lat_rad = np.radians(latitudes)
+    lon_rad = np.radians(longitudes)
+
+    x = np.cos(lat_rad) * np.cos(lon_rad)
+    y = np.cos(lat_rad) * np.sin(lon_rad)
+    z = np.sin(lat_rad)
+
+    return np.column_stack((x, y, z))
+
+
+def timestamps_to_nanoseconds(series: pd.Series) -> np.ndarray:
+    """
+    Convert timezone-aware timestamps to integer nanoseconds.
+
+    Pandas 3 may preserve microsecond precision when reading Parquet.
+    Explicit conversion prevents comparisons between microseconds
+    and nanoseconds from silently eliminating valid candidates.
+    """
+
+    timestamps = pd.to_datetime(
+        series,
+        utc=True,
+        errors="coerce",
+    )
+
+    return timestamps.dt.as_unit("ns").astype("int64").to_numpy()
+
+
+def process_terra_aqua_matching(
+    date_from: str,
+    date_to: str,
+    output_dir: str | Path | None = None,
+    progress_callback: Callable[[int, str], None] | None = None,
+    cancellation_check: Callable[[], bool] | None = None,
+    batch_size: int = 20_000,
+) -> dict:
+    """
+    Find exploratory Terra-Aqua spatial and temporal candidate pairs.
+
+    date_from and date_to are inclusive YYYY-MM-DD dates.
+
+    This identifies candidate relationships only. It does not confirm
+    that two satellite observations represent the same physical fire.
+    """
+
+    start_date = date.fromisoformat(date_from)
+    final_date = date.fromisoformat(date_to)
+
+    if final_date < start_date:
+        raise ValueError("date_to must be on or after date_from.")
+
+    if batch_size < 1:
+        raise ValueError("batch_size must be greater than zero.")
+
+    if not INPUT_FILE.exists():
+        raise FileNotFoundError(
+            f"Historical Parquet dataset not found: {INPUT_FILE}"
+        )
+
+    end_exclusive = final_date + timedelta(days=1)
+
+    # One-day buffer on both sides allows nearby observations
+    # around the requested period to be considered.
+    scan_start = start_date - timedelta(days=1)
+    scan_end = end_exclusive + timedelta(days=1)
+
+    if output_dir is None:
+        output_path = (
+            DEFAULT_OUTPUT_ROOT
+            / f"terra_aqua_matching_{date_from}_{date_to}"
+        )
+    else:
+        output_path = Path(output_dir)
+
+    output_path.mkdir(parents=True, exist_ok=True)
+
+    candidate_file = output_path / "candidate_pairs.csv"
+    sensitivity_file = output_path / "sensitivity_summary.csv"
+
+    # Remove old outputs so a retry does not append duplicate rows.
+    if candidate_file.exists():
+        candidate_file.unlink()
+
+    if sensitivity_file.exists():
+        sensitivity_file.unlink()
+
+    report_progress(progress_callback, 2, "Opening historical dataset.")
+    check_cancelled(cancellation_check)
+
+    dataset = ds.dataset(INPUT_FILE, format="parquet")
+
+    missing_columns = [
+        column
+        for column in REQUIRED_COLUMNS
+        if column not in dataset.schema.names
+    ]
+
+    if missing_columns:
+        raise ValueError(
+            "The historical Parquet dataset is missing required columns: "
+            + ", ".join(missing_columns)
+        )
+
+    date_filter = build_date_filter(
+        dataset,
+        scan_start,
+        scan_end,
+    )
+
+    report_progress(
+        progress_callback,
+        5,
+        "Reading observations in the requested date window.",
+    )
+
+    table = dataset.to_table(
+        columns=REQUIRED_COLUMNS,
+        filter=date_filter,
+    )
+
+    check_cancelled(cancellation_check)
+
+    if table.num_rows == 0:
+        raise ValueError(
+            "No observations were found in the requested date window."
+        )
+
+    report_progress(
+        progress_callback,
+        15,
+        f"Loaded {table.num_rows:,} observations. Preparing sensor records.",
+    )
+
+    data = table.to_pandas()
+
+    # Retain only the two sensors used in this pilot and FIRMS type 0.
+    data = data[
+        data["platform"].isin(["Terra", "Aqua"])
+    ].copy()
+
+    data["type_original"] = pd.to_numeric(
+        data["type_original"],
+        errors="coerce",
+    )
+
+    data = data[data["type_original"] == 0].copy()
+
+    data["latitude"] = pd.to_numeric(
+        data["latitude"],
+        errors="coerce",
+    )
+    data["longitude"] = pd.to_numeric(
+        data["longitude"],
+        errors="coerce",
+    )
+
+    data["timestamp"] = pd.to_datetime(
+        data["acquisition_datetime_utc"],
+        utc=True,
+        errors="coerce",
+    )
+
+    data = data.dropna(
+        subset=["latitude", "longitude", "timestamp"]
+    )
+
+    data = data[
+        data["latitude"].between(-90, 90)
+        & data["longitude"].between(-180, 180)
+    ].copy()
+
+    data = data.reset_index(drop=True)
+
+    terra = data[data["platform"] == "Terra"].copy()
+    aqua = data[data["platform"] == "Aqua"].copy()
+
+    if terra.empty or aqua.empty:
+        raise ValueError(
+            "Both Terra and Aqua type-0 observations are required "
+            "in the selected date window. "
+            f"Found Terra={len(terra):,}, Aqua={len(aqua):,}."
+        )
+
+    terra = terra.reset_index(drop=True)
+    aqua = aqua.reset_index(drop=True)
+
+    report_progress(
+        progress_callback,
+        25,
+        (
+            f"Prepared {len(terra):,} Terra and "
+            f"{len(aqua):,} Aqua observations."
+        ),
+    )
+
+    check_cancelled(cancellation_check)
+
+    aqua_lat = aqua["latitude"].to_numpy(dtype=np.float64)
+    aqua_lon = aqua["longitude"].to_numpy(dtype=np.float64)
+    terra_lat = terra["latitude"].to_numpy(dtype=np.float64)
+    terra_lon = terra["longitude"].to_numpy(dtype=np.float64)
+
+    aqua_xyz = coordinates_to_xyz(aqua_lat, aqua_lon)
+    terra_xyz = coordinates_to_xyz(terra_lat, terra_lon)
+
+    tree = cKDTree(aqua_xyz)
+
+    # Convert the 10 km surface distance to a unit-sphere chord distance.
+    angular_radius = MAX_DISTANCE_KM / EARTH_RADIUS_KM
+    chord_radius = 2.0 * math.sin(angular_radius / 2.0)
+
+    # IMPORTANT: explicitly convert both timestamp arrays to nanoseconds.
+    aqua_times = timestamps_to_nanoseconds(aqua["timestamp"])
+    terra_times = timestamps_to_nanoseconds(terra["timestamp"])
+
+    requested_start = pd.Timestamp(
+        start_date,
+        tz="UTC",
+    ).value
+
+    requested_end = pd.Timestamp(
+        end_exclusive,
+        tz="UTC",
+    ).value
+
+    max_time_ns = MAX_TIME_MINUTES * 60 * 1_000_000_000
+
+    sensitivity_counts = {
+        (distance, minutes): 0
+        for distance in DISTANCE_THRESHOLDS_KM
+        for minutes in TIME_THRESHOLDS_MINUTES
+    }
+
+    total_candidate_pairs = 0
+    total_batches = math.ceil(len(terra) / batch_size)
+
+    report_progress(
+        progress_callback,
+        30,
+        "Building spatial index and starting batched matching.",
+    )
+
+    output_columns = [
+        "terra_id",
+        "aqua_id",
+        "terra_date_utc",
+        "aqua_date_utc",
+        "terra_latitude",
+        "terra_longitude",
+        "aqua_latitude",
+        "aqua_longitude",
+        "distance_km",
+        "time_difference_minutes",
+        "terra_frp_original",
+        "aqua_frp_original",
+        "terra_confidence_original",
+        "aqua_confidence_original",
+        "terra_confidence_scale",
+        "aqua_confidence_scale",
+        "terra_daynight",
+        "aqua_daynight",
+        "terra_source_file",
+        "aqua_source_file",
+    ]
+
+    header_written = False
+
+    for batch_number, batch_start in enumerate(
+        range(0, len(terra), batch_size),
+        start=1,
+    ):
+        check_cancelled(cancellation_check)
+
+        batch_end = min(batch_start + batch_size, len(terra))
+
+        batch_xyz = terra_xyz[batch_start:batch_end]
+
+        nearby_lists = tree.query_ball_point(
+            batch_xyz,
+            r=chord_radius,
+        )
+
+        terra_indices = []
+        aqua_indices = []
+
+        for local_index, nearby_aqua in enumerate(nearby_lists):
+            if not nearby_aqua:
+                continue
+
+            terra_index = batch_start + local_index
+
+            terra_indices.extend(
+                [terra_index] * len(nearby_aqua)
+            )
+            aqua_indices.extend(nearby_aqua)
+
+        if terra_indices:
+            terra_indices_array = np.asarray(
+                terra_indices,
+                dtype=np.int64,
+            )
+            aqua_indices_array = np.asarray(
+                aqua_indices,
+                dtype=np.int64,
+            )
+
+            terra_batch_lat = terra_lat[terra_indices_array]
+            terra_batch_lon = terra_lon[terra_indices_array]
+
+            aqua_candidate_lat = aqua_lat[aqua_indices_array]
+            aqua_candidate_lon = aqua_lon[aqua_indices_array]
+
+            distances = haversine_km(
+                terra_batch_lat,
+                terra_batch_lon,
+                aqua_candidate_lat,
+                aqua_candidate_lon,
+            )
+
+            time_differences_ns = np.abs(
+                terra_times[terra_indices_array]
+                - aqua_times[aqua_indices_array]
+            )
+
+            time_differences = (
+                time_differences_ns / 60_000_000_000
+            )
+
+            within_limits = (
+                (distances <= MAX_DISTANCE_KM)
+                & (time_differences_ns <= max_time_ns)
+            )
+
+            terra_indices_array = terra_indices_array[within_limits]
+            aqua_indices_array = aqua_indices_array[within_limits]
+            distances = distances[within_limits]
+            time_differences = time_differences[within_limits]
+
+            if len(terra_indices_array):
+                terra_candidate_times = terra_times[
+                    terra_indices_array
+                ]
+                aqua_candidate_times = aqua_times[
+                    aqua_indices_array
+                ]
+
+                # Include a candidate if either observation falls
+                # inside the requested inclusive date range.
+                in_requested_period = (
+                    (
+                        (terra_candidate_times >= requested_start)
+                        & (terra_candidate_times < requested_end)
+                    )
+                    |
+                    (
+                        (aqua_candidate_times >= requested_start)
+                        & (aqua_candidate_times < requested_end)
+                    )
+                )
+
+                terra_indices_array = terra_indices_array[
+                    in_requested_period
+                ]
+                aqua_indices_array = aqua_indices_array[
+                    in_requested_period
+                ]
+                distances = distances[in_requested_period]
+                time_differences = time_differences[
+                    in_requested_period
+                ]
+
+            if len(terra_indices_array):
+                total_candidate_pairs += len(terra_indices_array)
+
+                for distance_threshold in DISTANCE_THRESHOLDS_KM:
+                    for time_threshold in TIME_THRESHOLDS_MINUTES:
+                        matching = (
+                            (distances <= distance_threshold)
+                            & (time_differences <= time_threshold)
+                        )
+
+                        sensitivity_counts[
+                            (distance_threshold, time_threshold)
+                        ] += int(np.count_nonzero(matching))
+
+                terra_rows = terra.iloc[
+                    terra_indices_array
+                ].reset_index(drop=True)
+
+                aqua_rows = aqua.iloc[
+                    aqua_indices_array
+                ].reset_index(drop=True)
+
+                result = pd.DataFrame(
+                    {
+                        "terra_id": terra_indices_array,
+                        "aqua_id": aqua_indices_array,
+                        "terra_date_utc": terra_rows["timestamp"],
+                        "aqua_date_utc": aqua_rows["timestamp"],
+                        "terra_latitude": terra_rows["latitude"],
+                        "terra_longitude": terra_rows["longitude"],
+                        "aqua_latitude": aqua_rows["latitude"],
+                        "aqua_longitude": aqua_rows["longitude"],
+                        "distance_km": distances,
+                        "time_difference_minutes": time_differences,
+                        "terra_frp_original": terra_rows["frp_original"],
+                        "aqua_frp_original": aqua_rows["frp_original"],
+                        "terra_confidence_original": (
+                            terra_rows["confidence_original"]
+                        ),
+                        "aqua_confidence_original": (
+                            aqua_rows["confidence_original"]
+                        ),
+                        "terra_confidence_scale": (
+                            terra_rows["confidence_scale"]
+                        ),
+                        "aqua_confidence_scale": (
+                            aqua_rows["confidence_scale"]
+                        ),
+                        "terra_daynight": terra_rows["daynight"],
+                        "aqua_daynight": aqua_rows["daynight"],
+                        "terra_source_file": terra_rows["source_file"],
+                        "aqua_source_file": aqua_rows["source_file"],
+                    },
+                    columns=output_columns,
+                )
+
+                result.to_csv(
+                    candidate_file,
+                    mode="a",
+                    index=False,
+                    header=not header_written,
+                )
+
+                header_written = True
+
+        progress = 30 + int(
+            (batch_number / total_batches) * 60
+        )
+
+        report_progress(
+            progress_callback,
+            progress,
+            (
+                f"Processed Terra batch {batch_number}/{total_batches}. "
+                f"Candidate pairs so far: {total_candidate_pairs:,}."
+            ),
+        )
+
+    sensitivity_rows = []
+
+    for (distance, minutes), count in sensitivity_counts.items():
+        sensitivity_rows.append(
+            {
+                "maximum_distance_km": distance,
+                "maximum_time_difference_minutes": minutes,
+                "candidate_pair_count": count,
+            }
+        )
+
+    sensitivity = pd.DataFrame(sensitivity_rows)
+
+    sensitivity.to_csv(
+        sensitivity_file,
+        index=False,
+    )
+
+    check_cancelled(cancellation_check)
+
+    report_progress(
+        progress_callback,
+        100,
+        "Terra-Aqua candidate matching completed.",
+    )
+
+    return {
+        "status": "completed",
+        "date_from": date_from,
+        "date_to": date_to,
+        "terra_observations": int(len(terra)),
+        "aqua_observations": int(len(aqua)),
+        "candidate_pair_count": int(total_candidate_pairs),
+        "candidate_file": str(candidate_file),
+        "sensitivity_file": str(sensitivity_file),
+        "output_directory": str(output_path),
+        "method_note": (
+            "Exploratory spatial-temporal candidate pairs only; "
+            "not confirmed individual fire matches."
+        ),
+    }
+
+
+if __name__ == "__main__":
+    # Standalone pilot run for January 2019.
+    # The background worker will call the function above directly.
+    result = process_terra_aqua_matching(
+        date_from="2019-01-01",
+        date_to="2019-01-31",
+        progress_callback=lambda progress, message: print(
+            f"[{progress:3d}%] {message}"
+        ),
+    )
+
+    print("\nRESULT")
+    for key, value in result.items():
+        print(f"{key}: {value}")
